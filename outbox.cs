@@ -28,6 +28,17 @@ using System.Text;
 using System.Threading;
 using Microsoft.Win32;
 
+using System.Reflection;
+
+// File properties shown in Windows Explorer. / Thông tin tệp hiện trong File Explorer.
+[assembly: AssemblyTitle("Antigravity Outbox client")]
+[assembly: AssemblyDescription("Client of Antigravity Outbox / Client của Antigravity Outbox")]
+[assembly: AssemblyProduct("Antigravity Outbox client")]
+[assembly: AssemblyCompany("Nguyễn Duy Tùng (duytung.vn)")]
+[assembly: AssemblyCopyright("(©) Nguyễn Duy Tùng — duytung.vn. MIT License.")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyInformationalVersion("1.0.0")]
 static class Client
 {
     const string Magic = "AGOB2";

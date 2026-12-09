@@ -36,9 +36,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("Antigravity Outbox client")]
 [assembly: AssemblyCompany("Nguyễn Duy Tùng (duytung.vn)")]
 [assembly: AssemblyCopyright("(©) Nguyễn Duy Tùng — duytung.vn. MIT License.")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
 static class Client
 {
     const string Magic = "AGOB2";
@@ -47,6 +47,7 @@ static class Client
     [DllImport("kernel32")] static extern uint GetCurrentThreadId();
     [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32")] static extern bool IsProcessInJob(IntPtr proc, IntPtr job, out bool result);
+    [DllImport("kernel32")] static extern bool QueryInformationJobObject(IntPtr job, int cls, byte[] info, int len, IntPtr ret);
     [DllImport("user32")] static extern IntPtr GetThreadDesktop(uint tid);
     [DllImport("user32")] static extern IntPtr GetProcessWindowStation();
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr h, int index, StringBuilder buf, int len, out int needed);
@@ -55,6 +56,30 @@ static class Client
     {
         var sb = new StringBuilder(256); int n;
         return GetUserObjectInformation(h, 2, sb, sb.Capacity * 2, out n) ? sb.ToString() : "?";
+    }
+
+    // Does this command's job kill its children when it ends? (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    // Job của lệnh này có giết tiến trình con khi kết thúc không?
+    static bool JobKills()
+    {
+        var b = new byte[IntPtr.Size == 8 ? 144 : 112];
+        return QueryInformationJobObject(IntPtr.Zero, 9, b, b.Length, IntPtr.Zero) && (BitConverter.ToUInt32(b, 16) & 0x2000) != 0;
+    }
+
+    // Server closed, but not by the user: ask Task Scheduler to open it and wait, instead of failing the command.
+    // Máy chủ tắt mà không phải do người dùng: nhờ Task Scheduler mở lại rồi đợi, thay vì báo hỏng lệnh.
+    static bool Wake(NamedPipeClientStream pipe)
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(@"Software\AntigravityOutbox")) if (k != null && k.GetValue("StoppedByUser") != null) return false;
+            var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), "/run /tn AntigravityOutbox-Watchdog")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
+            using (var p = System.Diagnostics.Process.Start(psi)) if (!p.WaitForExit(5000) || p.ExitCode != 0) return false;
+            pipe.Connect(8000);
+            return true;
+        }
+        catch { return false; }
     }
 
     static bool? vi;
@@ -131,10 +156,13 @@ static class Client
         try { pipe.Connect(2000); }
         catch (Exception ex)
         {
-            Say(T("outbox: cannot connect to Antigravity Outbox (", "outbox: không kết nối được Antigravity Outbox (") + ex.Message.Trim() + ").\n" +
-                T("        Start AntigravityOutbox.exe on this PC (icon in the system tray). The command was NOT run.\n",
-                  "        Hãy mở AntigravityOutbox.exe trên máy (biểu tượng ở khay hệ thống). Lệnh CHƯA được chạy.\n"));
-            return 125;
+            if (!(ex is TimeoutException) || !Wake(pipe))
+            {
+                Say(T("outbox: cannot connect to Antigravity Outbox (", "outbox: không kết nối được Antigravity Outbox (") + ex.Message.Trim() + ").\n" +
+                    T("        Start AntigravityOutbox.exe on this PC (icon in the system tray). The command was NOT run.\n",
+                      "        Hãy mở AntigravityOutbox.exe trên máy (biểu tượng ở khay hệ thống). Lệnh CHƯA được chạy.\n"));
+                return 125;
+            }
         }
 
         var bw = new BinaryWriter(pipe, new UTF8Encoding(false));
@@ -142,6 +170,9 @@ static class Client
         if (cleanEnv) bw.Write(-1);
         else
         {
+            // Let the server see how Antigravity runs commands now. / Cho máy chủ biết Antigravity đang chạy lệnh kiểu gì.
+            Environment.SetEnvironmentVariable("OUTBOX_CLIENT_DESKTOP", ObjName(GetProcessWindowStation()) + "\\" + ObjName(GetThreadDesktop(GetCurrentThreadId())));
+            Environment.SetEnvironmentVariable("OUTBOX_CLIENT_JOBKILL", JobKills() ? "1" : "0");
             var env = Environment.GetEnvironmentVariables();
             bw.Write(env.Count);
             foreach (DictionaryEntry kv in env) { bw.Write((string)kv.Key); bw.Write((string)kv.Value ?? ""); }

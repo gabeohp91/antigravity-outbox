@@ -15,13 +15,13 @@
 
 ## What Outbox solves / Outbox giải quyết vấn đề gì
 
-Every `run_command` of Antigravity (App, IDE and the `agy` CLI) runs inside **exebox**: a hidden desktop `WinSta0\exebox-*` plus a Job Object that kills child processes when the command ends. Exebox is not the Terminal Sandbox: turning the sandbox off does not remove exebox. Consequences:
+Every `run_command` of Antigravity (App, IDE and the `agy` CLI) runs inside **exebox**: a Job Object that kills child processes when the command ends, and in many versions also a hidden desktop `WinSta0\exebox-*` (`agy` 1.5.27 uses the real desktop but still kills child processes). Exebox is not the Terminal Sandbox: turning the sandbox off does not remove exebox. Consequences (the last two and the first one only on the hidden desktop):
 - GUI apps started by a command never appear on screen.
 - Apps are killed when the command ends.
 - COM `GetActiveObject` fails with `MK_E_UNAVAILABLE`.
 - Commands cannot see the user's real windows.
 
-Mọi lệnh `run_command` của Antigravity (App, IDE và CLI `agy`) đều chạy trong **exebox**: một desktop ẩn `WinSta0\exebox-*` kèm một Job Object giết tiến trình con khi lệnh kết thúc. Exebox khác với Terminal Sandbox: tắt sandbox thì exebox vẫn còn. Hệ quả:
+Mọi lệnh `run_command` của Antigravity (App, IDE và CLI `agy`) đều chạy trong **exebox**: một Job Object giết tiến trình con khi lệnh kết thúc, và ở nhiều phiên bản còn thêm một desktop ẩn `WinSta0\exebox-*` (`agy` 1.5.27 chạy trên desktop thật nhưng vẫn giết tiến trình con). Exebox khác với Terminal Sandbox: tắt sandbox thì exebox vẫn còn. Hệ quả (ý đầu và hai ý cuối chỉ xảy ra trên desktop ẩn):
 - App GUI mở ra không hiện lên màn hình.
 - App bị giết khi lệnh kết thúc.
 - COM `GetActiveObject` báo lỗi `MK_E_UNAVAILABLE`.
@@ -49,13 +49,13 @@ Security / Bảo mật:
 Replace `<FULL PATH OF THIS FILE>` with the path of this md file, then run the block below in **one** `run_command` (PowerShell). It:
 1. extracts the source code at the end of this file,
 2. compiles it into `%LOCALAPPDATA%\Programs\AntigravityOutbox`,
-3. turns on start-with-Windows and adds the folder to the user PATH,
+3. turns on start-with-Windows and automatic reopening (task `AntigravityOutbox-Watchdog`), creates a Start menu shortcut and adds the folder to the user PATH,
 4. starts the server through Task Scheduler (started directly from inside exebox, the server would be trapped in exebox).
 
 Thay `<FULL PATH OF THIS FILE>` bằng đường dẫn của chính tệp md này, rồi chạy khối lệnh dưới đây trong **một** lần `run_command` (PowerShell). Khối lệnh:
 1. tách mã nguồn ở cuối tệp ra,
 2. biên dịch vào `%LOCALAPPDATA%\Programs\AntigravityOutbox`,
-3. bật khởi động cùng Windows và thêm thư mục cài vào PATH người dùng,
+3. bật khởi động cùng Windows và tự mở lại khi bị tắt (tác vụ `AntigravityOutbox-Watchdog`), tạo lối tắt trong Start và thêm thư mục cài vào PATH người dùng,
 4. khởi động máy chủ qua Task Scheduler (chạy thẳng từ trong exebox thì máy chủ sẽ bị nhốt lại trong exebox).
 
 ```powershell
@@ -72,6 +72,7 @@ foreach ($name in 'AntigravityOutbox.cs', 'outbox.cs') {
     while ($lines[$e] -ne $fence) { $e++ }
     [IO.File]::WriteAllLines((Join-Path $dir $name), [string[]]$lines[$s..($e - 1)], (New-Object Text.UTF8Encoding $true))
 }
+Unregister-ScheduledTask -TaskName 'AntigravityOutbox-Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process AntigravityOutbox -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 1
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -83,14 +84,12 @@ if ($LASTEXITCODE) { throw 'Compiling outbox.exe failed' }
 Start-Process -FilePath "$dir\AntigravityOutbox.exe" -ArgumentList '--autostart-on' -Wait
 $p = [Environment]::GetEnvironmentVariable('Path', 'User'); if (-not $p) { $p = '' }
 if (($p -split ';') -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path', (($p.TrimEnd(';') + ';' + $dir).TrimStart(';')), 'User') }
-$tn = 'AntigravityOutbox-Start'
-$act = New-ScheduledTaskAction -Execute "$dir\AntigravityOutbox.exe"
-$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$pri = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName $tn -Action $act -Settings $set -Principal $pri -Force | Out-Null
-Start-ScheduledTask -TaskName $tn
+$w = Start-Process -FilePath "$dir\AntigravityOutbox.exe" -ArgumentList '--watchdog-on' -Wait -PassThru
+if ($w.ExitCode) { throw 'Creating the AntigravityOutbox-Watchdog task failed' }
+Start-ScheduledTask -TaskName 'AntigravityOutbox-Watchdog'
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'Antigravity Outbox.lnk'))
+$lnk.TargetPath = "$dir\AntigravityOutbox.exe"; $lnk.Save()
 Start-Sleep 3
-Unregister-ScheduledTask -TaskName $tn -Confirm:$false
 & "$dir\outbox.exe" --status
 ```
 
@@ -149,13 +148,13 @@ Nếu báo không tìm thấy `outbox`, nghĩa là PATH chưa có hiệu lực v
 
 Report four things:
 - Installed in `%LOCALAPPDATA%\Programs\AntigravityOutbox`.
-- Start-with-Windows is on. The tray icon offers: pause, log, language (English / Tiếng Việt), exit.
+- Start-with-Windows and automatic reopening are on. Click the tray icon, or search "Antigravity Outbox" in Start, to open the window with the switches.
 - The default rule was added to `~/.gemini/GEMINI.md`, with the backup location.
 - The rule only applies to **new conversations**.
 
 Báo bốn việc:
 - Đã cài ở `%LOCALAPPDATA%\Programs\AntigravityOutbox`.
-- Đã bật khởi động cùng Windows. Biểu tượng ở khay có: tạm dừng nhận lệnh, nhật ký, ngôn ngữ (English / Tiếng Việt), thoát.
+- Đã bật khởi động cùng Windows và tự mở lại khi bị tắt. Bấm biểu tượng ở khay, hoặc tìm "Antigravity Outbox" trong Start, để mở cửa sổ có các công tắc.
 - Quy tắc mặc định đã được thêm vào `~/.gemini/GEMINI.md`, kèm vị trí bản sao lưu.
 - Quy tắc chỉ áp dụng cho **hội thoại mới**.
 
@@ -166,8 +165,8 @@ Báo bốn việc:
 <!-- antigravity-outbox:start -->
 ## Antigravity Outbox: run commands outside exebox (default) / chạy lệnh ngoài exebox (mặc định)
 
-- Antigravity's `run_command` always runs inside exebox: hidden desktop `WinSta0\exebox-*` plus a job that kills child processes when the command ends (still there with the Terminal Sandbox off). So GUI apps never show, do not survive into the next command, and COM `GetActiveObject` fails with `MK_E_UNAVAILABLE`.
-  `run_command` của Antigravity luôn chạy trong exebox: desktop ẩn `WinSta0\exebox-*` kèm job giết tiến trình con khi lệnh kết thúc (tắt Terminal Sandbox vẫn còn). Vì vậy app GUI không hiện, không sống sang lệnh sau, COM `GetActiveObject` lỗi `MK_E_UNAVAILABLE`.
+- Antigravity's `run_command` runs inside exebox: a job that kills child processes when the command ends, and in many versions also a hidden desktop `WinSta0\exebox-*` (still there with the Terminal Sandbox off). So GUI apps do not survive into the next command; on the hidden desktop they never show and COM `GetActiveObject` fails with `MK_E_UNAVAILABLE`.
+  `run_command` của Antigravity chạy trong exebox: job giết tiến trình con khi lệnh kết thúc, và ở nhiều phiên bản còn thêm desktop ẩn `WinSta0\exebox-*` (tắt Terminal Sandbox vẫn còn). Vì vậy app GUI không sống sang lệnh sau; trên desktop ẩn thì app không hiện và COM `GetActiveObject` lỗi `MK_E_UNAVAILABLE`.
 - **Default: every terminal command, script and exe goes through Outbox** (`outbox.exe`, on PATH). / **Mặc định: mọi lệnh terminal, script và exe đều chạy qua Outbox**:
   - One line / Một dòng: `outbox '<PowerShell command>'` (single quotes outside; a single quote inside becomes `''` / nháy đơn ở ngoài; nháy đơn bên trong viết thành `''`).
   - Multi-line, with `$variables` or double quotes: pipe a single-quoted here-string / Nhiều dòng, có `$biến` hoặc nháy kép: truyền qua stdin bằng here-string nháy đơn:
@@ -213,9 +212,11 @@ Báo bốn việc:
 ## Uninstall / Gỡ cài đặt
 
 ```powershell
+Unregister-ScheduledTask -TaskName 'AntigravityOutbox-Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process AntigravityOutbox -ErrorAction SilentlyContinue | Stop-Process -Force
 Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name AntigravityOutbox -ErrorAction SilentlyContinue
 Remove-Item 'HKCU:\Software\AntigravityOutbox' -Recurse -ErrorAction SilentlyContinue
+Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'Antigravity Outbox.lnk') -ErrorAction SilentlyContinue
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\AntigravityOutbox'
 [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path', 'User')) -split ';' | Where-Object { $_ -and $_ -ne $dir }) -join ';'), 'User')
 $g = Join-Path $HOME '.gemini\GEMINI.md'

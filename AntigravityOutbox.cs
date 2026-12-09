@@ -23,6 +23,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -35,15 +36,17 @@ using System.Reflection;
 [assembly: AssemblyProduct("Antigravity Outbox")]
 [assembly: AssemblyCompany("Nguyễn Duy Tùng (duytung.vn)")]
 [assembly: AssemblyCopyright("(©) Nguyễn Duy Tùng — duytung.vn. MIT License.")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
 static class N
 {
     [DllImport("kernel32", SetLastError = true)] public static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint pid);
     [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr CreateJobObject(IntPtr attr, string name);
     [DllImport("kernel32", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
     [DllImport("kernel32", SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("user32")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32")] public static extern bool AllowSetForegroundWindow(int pid);
     [DllImport("kernel32")] public static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32")] public static extern bool IsProcessInJob(IntPtr proc, IntPtr job, out bool result);
     [DllImport("kernel32")] public static extern IntPtr GetCurrentProcess();
@@ -115,13 +118,14 @@ static class Proto
 
 static class Outbox
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.1.0";
     public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravityOutbox");
     public static readonly string JobDir = Path.Combine(Dir, "jobs");
     public static readonly string TmpDir = Path.Combine(Dir, "tmp");
     public static readonly string LogPath = Path.Combine(Dir, "outbox.log");
     public static volatile bool Paused;
     public static int Running;
+    public static DateTime LastCommand = DateTime.MinValue;
     static int seq;
     static readonly object logLock = new object();
 
@@ -230,6 +234,7 @@ static class Outbox
                 for (int i = 0; i < envCount; i++) { string k = br.ReadString(), v = br.ReadString(); env[k] = v; }
             }
             bool fwdIn = br.ReadBoolean();
+            Health.Observe(env);
 
             if (op == "status")
             {
@@ -243,7 +248,7 @@ static class Outbox
             }
             if (Paused)
             {
-                c.Text(Proto.Note, L.T("outbox: Antigravity Outbox is paused (resume it from the tray icon).\n", "outbox: Antigravity Outbox đang tạm dừng (bật lại ở biểu tượng khay).\n"));
+                c.Text(Proto.Note, L.T("outbox: Antigravity Outbox is paused (resume it in the Outbox window or tray icon).\n", "outbox: Antigravity Outbox đang tạm dừng (bật lại ở cửa sổ Outbox hoặc biểu tượng khay).\n"));
                 c.Finish(125);
                 Log("#" + id + L.T(" REFUSED (paused) pid ", " TỪ CHỐI (tạm dừng) pid ") + cpid + ": " + Short(cmd, 200));
                 return;
@@ -255,6 +260,7 @@ static class Outbox
                 cwd = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             }
             Log("#" + id + " " + op.ToUpper() + " pid " + cpid + " [" + shell + (env == null ? L.T(", server environment", ", môi trường máy chủ") : "") + "] " + cwd + " > " + Short(cmd, 400));
+            LastCommand = DateTime.Now;
             if (op == "detach") Detach(c, id, cwd, shell, cmd, env);
             else Run(c, id, cwd, shell, cmd, env, fwdIn);
         }
@@ -455,6 +461,349 @@ static class Outbox
     }
 }
 
+// What Outbox knows about Antigravity. Everything is measured, nothing depends on a version number or on the name "exebox".
+// Những gì Outbox biết về Antigravity. Tất cả đều đo thật, không dựa vào số phiên bản hay cái tên "exebox".
+static class Health
+{
+    public const string Task = "AntigravityOutbox-Watchdog";
+    const string SeenKey = L.Key + @"\Seen";
+    static readonly string Gemini = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
+    static readonly string RuleFile = Path.Combine(Gemini, "GEMINI.md");
+    static readonly string RuleCopy = Path.Combine(Outbox.Dir, "gemini_rule.md");
+    static readonly Regex Block = new Regex("<!-- antigravity-outbox:start -->.*?<!-- antigravity-outbox:end -->", RegexOptions.Singleline);
+    static readonly object seenLock = new object();
+
+    public static bool Flag(string name)
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(L.Key)) return k != null && k.GetValue(name) != null; } catch { return false; }
+    }
+    public static void SetFlag(string name, bool on)
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(L.Key))
+                if (on) k.SetValue(name, 1); else k.DeleteValue(name, false);
+        }
+        catch (Exception e) { Outbox.Log(name + ": " + e.Message); }
+    }
+
+    // The client reports its desktop and whether its job kills children. Remember the latest result per Antigravity product.
+    // Client báo desktop của nó và job có giết tiến trình con không. Nhớ kết quả mới nhất theo từng sản phẩm Antigravity.
+    public static void Observe(Dictionary<string, string> env)
+    {
+        string desk, kill, dir, ver;
+        if (env == null || !env.TryGetValue("OUTBOX_CLIENT_DESKTOP", out desk)) return;
+        env.TryGetValue("OUTBOX_CLIENT_JOBKILL", out kill);
+        env.Remove("OUTBOX_CLIENT_DESKTOP"); env.Remove("OUTBOX_CLIENT_JOBKILL");
+        // Skip nested calls (already outside) and calls that do not come from an Antigravity agent.
+        // Bỏ qua lệnh lồng nhau (đã ở ngoài) và lệnh không đến từ agent của Antigravity.
+        if (env.ContainsKey("ANTIGRAVITY_OUTBOX") || !env.ContainsKey("ANTIGRAVITY_AGENT")) return;
+        env.TryGetValue("ANTIGRAVITY_APP_DATA_DIR", out dir);
+        env.TryGetValue("ANTIGRAVITY_LS_VERSION", out ver);
+        string product = string.IsNullOrEmpty(dir) ? "antigravity" : dir.TrimEnd('\\', '/');
+        product = product.Substring(product.LastIndexOfAny(new[] { '\\', '/' }) + 1);
+        string mode = !desk.Equals(@"WinSta0\Default", StringComparison.OrdinalIgnoreCase) ? "hidden" : kill == "1" ? "kill" : "free";
+        string now = (ver ?? "?") + "|" + mode;
+        try
+        {
+            lock (seenLock)
+                using (var k = Registry.CurrentUser.CreateSubKey(SeenKey))
+                {
+                    string old = Convert.ToString(k.GetValue(product, ""));
+                    if (!old.StartsWith(now + "|"))
+                        Outbox.Log(L.T("ANTIGRAVITY CHANGED ", "ANTIGRAVITY THAY ĐỔI ") + product + ": " + (old == "" ? "-" : old) + " -> " + now + " (" + desk + ")");
+                    k.SetValue(product, now + "|" + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
+                }
+        }
+        catch (Exception e) { Outbox.Log("Seen: " + e.Message); }
+    }
+
+    public class Row { public int State; public string Name, Text; }   // State: 0 unknown, 1 good, 2 warning / 0 chưa rõ, 1 tốt, 2 cảnh báo
+
+    public static List<Row> Seen()
+    {
+        var rows = new List<Row>();
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(SeenKey))
+                if (k != null)
+                    foreach (var n in k.GetValueNames())
+                    {
+                        var p = Convert.ToString(k.GetValue(n)).Split('|');
+                        if (p.Length < 3 || rows.Count == 5) continue;
+                        string name = n == "antigravity" ? "Antigravity App" : n == "antigravity-ide" ? "Antigravity IDE" : n == "antigravity-cli" ? "Antigravity CLI" : n;
+                        string ver = p[0].StartsWith("cli-") ? p[0].Substring(4) : p[0];
+                        string mode = p[1] == "hidden" ? L.T("hidden desktop, needs Outbox", "desktop ẩn, cần Outbox")
+                            : p[1] == "kill" ? L.T("closes child apps, needs Outbox", "tự đóng app con, cần Outbox")
+                            : L.T("no limits found", "không còn giới hạn");
+                        rows.Add(new Row { State = 1, Name = name, Text = (ver == "?" ? "" : ver + " · ") + mode });
+                    }
+        }
+        catch { }
+        if (rows.Count == 0) rows.Add(new Row { Name = "Antigravity", Text = L.T("waiting for the first command", "đang chờ lệnh đầu tiên") });
+        return rows;
+    }
+
+    public static Row Rule()
+    {
+        var r = new Row { Name = L.T("Rule in GEMINI.md", "Quy tắc GEMINI.md"), State = 2, Text = L.T("missing, agents will skip Outbox", "đã mất, agent sẽ không dùng Outbox") };
+        try
+        {
+            if (!File.Exists(RuleFile)) return r;
+            var m = Block.Match(File.ReadAllText(RuleFile));
+            if (!m.Success) return r;
+            r.State = 1; r.Text = L.T("in place", "đang có");
+            // Keep a copy so the rule can be put back if an update removes it.
+            // Giữ một bản để đưa lại được nếu bản cập nhật làm mất quy tắc.
+            if (!File.Exists(RuleCopy) || File.ReadAllText(RuleCopy) != m.Value) { Directory.CreateDirectory(Outbox.Dir); File.WriteAllText(RuleCopy, m.Value, new UTF8Encoding(false)); }
+        }
+        catch (Exception e) { if (r.State != 1) { r.State = 0; r.Text = e.Message; } }
+        return r;
+    }
+    public static bool CanRestoreRule { get { return File.Exists(RuleCopy); } }
+
+    // Only runs when the user presses the button. / Chỉ chạy khi người dùng bấm nút.
+    public static void RestoreRule()
+    {
+        string t = "";
+        if (File.Exists(RuleFile))
+        {
+            t = File.ReadAllText(RuleFile);
+            if (Block.IsMatch(t)) return;
+            string bak = Path.Combine(Gemini, @"config\_Archive\" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + "_outbox_rule");
+            Directory.CreateDirectory(bak);
+            File.Copy(RuleFile, Path.Combine(bak, "GEMINI.md"));
+        }
+        Directory.CreateDirectory(Gemini);
+        File.WriteAllText(RuleFile, (t.TrimEnd() + "\n\n" + File.ReadAllText(RuleCopy) + "\n").TrimStart(), new UTF8Encoding(false));
+        Outbox.Log(L.T("GEMINI.md rule restored by the user", "Người dùng đã khôi phục quy tắc GEMINI.md"));
+    }
+
+    public static Row Sandbox()
+    {
+        var r = new Row { Name = "Terminal Sandbox", Text = L.T("setting not found", "không thấy cài đặt") };
+        try
+        {
+            string f = Path.Combine(Gemini, @"config\config.json");
+            var m = File.Exists(f) ? Regex.Match(File.ReadAllText(f), "\"enableTerminalSandbox\"\\s*:\\s*(true|false)") : Match.Empty;
+            if (m.Success)
+            {
+                bool on = m.Groups[1].Value == "true";
+                r.State = on ? 2 : 1;
+                r.Text = on ? L.T("on, commands cannot reach Outbox", "đang bật, lệnh không tới được Outbox") : L.T("off, as Outbox needs", "đang tắt, đúng như Outbox cần");
+            }
+        }
+        catch { }
+        return r;
+    }
+
+    public static Row InPath()
+    {
+        string dir = Path.GetDirectoryName(Application.ExecutablePath);
+        foreach (var p in ((Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User) ?? "") + ";" + (Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine) ?? "")).Split(';'))
+            if (p.Trim().TrimEnd('\\').Equals(dir, StringComparison.OrdinalIgnoreCase)) return new Row { State = 1, Name = L.T("outbox command", "Lệnh outbox"), Text = L.T("on PATH", "có trong PATH") };
+        return new Row { State = 2, Name = L.T("outbox command", "Lệnh outbox"), Text = L.T("not on PATH", "không có trong PATH") };
+    }
+
+    // ---------- watchdog task / tác vụ canh ----------
+    static int Schtasks(string args)
+    {
+        try
+        {
+            using (var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args) { UseShellExecute = false, CreateNoWindow = true }))
+                return p.WaitForExit(15000) ? p.ExitCode : -1;
+        }
+        catch { return -1; }
+    }
+    public static bool WatchdogOn() { return Schtasks("/query /tn " + Task) == 0; }
+    public static bool RunWatchdog() { return Schtasks("/run /tn " + Task) == 0; }
+    public static bool SetWatchdog(bool on)
+    {
+        if (!on) return Schtasks("/delete /f /tn " + Task) == 0;
+        string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+            "<RegistrationInfo><Description>Reopens Antigravity Outbox if it stops / Mở lại Antigravity Outbox nếu bị tắt</Description></RegistrationInfo>" +
+            "<Triggers><TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>" +
+            "<Principals><Principal id=\"Author\"><UserId>" + WindowsIdentity.GetCurrent().User.Value + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
+            "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
+            "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>" +
+            "<Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape("\"" + Application.ExecutablePath + "\"") + "</Command><Arguments>--ensure</Arguments></Exec></Actions></Task>";
+        Directory.CreateDirectory(Outbox.Dir);
+        string f = Path.Combine(Outbox.Dir, "watchdog.xml");
+        File.WriteAllText(f, xml, Encoding.Unicode);
+        try { return Schtasks("/create /f /tn " + Task + " /xml \"" + f + "\"") == 0; }
+        finally { try { File.Delete(f); } catch { } }
+    }
+}
+
+// Colours follow the Windows app theme. / Màu theo giao diện sáng/tối của Windows.
+class Theme
+{
+    public Color Back, Text, Dim, Line, Off, Accent, Warn;
+    public bool Dark;
+    public Theme()
+    {
+        try { Dark = Convert.ToInt32(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1)) == 0; } catch { }
+        Back = Dark ? Color.FromArgb(32, 33, 36) : Color.White;
+        Text = Dark ? Color.FromArgb(240, 240, 242) : Color.FromArgb(28, 29, 32);
+        Dim = Dark ? Color.FromArgb(170, 173, 180) : Color.FromArgb(92, 96, 104);
+        Line = Dark ? Color.FromArgb(60, 62, 67) : Color.FromArgb(224, 226, 230);
+        Off = Dark ? Color.FromArgb(120, 123, 130) : Color.FromArgb(140, 144, 152);
+        Accent = Dark ? Color.FromArgb(52, 168, 83) : Color.FromArgb(24, 128, 56);
+        Warn = Dark ? Color.FromArgb(250, 184, 80) : Color.FromArgb(176, 96, 0);
+    }
+}
+
+// A whole-row on/off switch; still a CheckBox for keyboard and screen readers.
+// Công tắc chiếm cả dòng; vẫn là CheckBox để dùng được bàn phím và trình đọc màn hình.
+class SwitchRow : CheckBox
+{
+    public Theme Th; public string Note; public float K; public Font Small;
+    public SwitchRow() { AutoCheck = false; Cursor = Cursors.Hand; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Th.Back);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int w = (int)(40 * K), h = (int)(20 * K), x = Width - w - (int)(4 * K), y = (Height - h) / 2;
+        var f = TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+        TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(3 * K), (int)(5 * K), x - (int)(11 * K), (int)(23 * K)), Enabled ? Th.Text : Th.Off, f);
+        TextRenderer.DrawText(g, Note, Small, new Rectangle((int)(3 * K), (int)(28 * K), x - (int)(11 * K), (int)(20 * K)), Enabled ? Th.Dim : Th.Off, f);
+        bool on = Checked && Enabled;
+        using (var p = new GraphicsPath())
+        {
+            p.AddArc(x, y, h, h, 90, 180); p.AddArc(x + w - h, y, h, h, 270, 180); p.CloseFigure();
+            if (on) using (var b = new SolidBrush(Th.Accent)) g.FillPath(b, p);
+            else using (var pen = new Pen(Th.Off, 1.5f * K)) g.DrawPath(pen, p);
+        }
+        int d = h - (int)(8 * K), kx = on ? x + w - d - (int)(4 * K) : x + (int)(4 * K);
+        using (var b = new SolidBrush(on ? Color.White : Th.Off)) g.FillEllipse(b, kx, y + (h - d) / 2, d, d);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, Th.Text, Th.Back);
+    }
+}
+
+// The control window. Closing it leaves the server running in the tray.
+// Cửa sổ điều khiển. Đóng cửa sổ thì máy chủ vẫn chạy ở khay.
+class ControlPanel : Form
+{
+    [DllImport("dwmapi")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+    readonly TrayApp app; readonly Theme th = new Theme(); readonly float k;
+    readonly Font big, small;
+    readonly Label state, sub;
+    readonly SwitchRow accept, startup, reopen;
+    readonly bool canRestore;
+    readonly List<Label[]> rows = new List<Label[]>();
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 1000 };
+    bool watchdog; int n;
+    const int W = 470, Pad = 22;
+    int S(float v) { return (int)Math.Round(v * k); }
+
+    public ControlPanel(TrayApp app, Icon icon)
+    {
+        this.app = app;
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f;
+        AutoScaleMode = AutoScaleMode.None;
+        Text = "Antigravity Outbox"; Icon = icon; BackColor = th.Back; ForeColor = th.Text;
+        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Segoe UI", 10.5f); big = new Font("Segoe UI Semibold", 17f); small = new Font("Segoe UI", 9f);
+
+        int y = 16;
+        state = Lab(Pad - 3, y, W - 2 * Pad, 38, big, th.Text); y += 38;
+        sub = Lab(Pad, y, W - 2 * Pad, 20, small, th.Dim); y += 30;
+        accept = Sw(ref y, L.T("Accept commands from Antigravity", "Nhận lệnh từ Antigravity"), L.T("When off, agents are told Outbox is paused", "Khi tắt, agent được báo là Outbox đang tạm dừng"));
+        startup = Sw(ref y, L.T("Start with Windows", "Khởi động cùng Windows"), L.T("Opens quietly in the tray when you sign in", "Tự mở ở khay khi bạn đăng nhập"));
+        reopen = Sw(ref y, L.T("Reopen if it gets closed", "Tự mở lại khi bị tắt"), L.T("Needs Start with Windows. Exit still closes it", "Cần bật mục trên. Bấm Thoát thì vẫn tắt hẳn"));
+        accept.Click += delegate { app.SetPaused(!Outbox.Paused); Sync(); };
+        startup.Click += delegate { TrayApp.SetAutoStart(!TrayApp.IsAutoStart()); app.BuildMenu(); Sync(); };
+        reopen.Click += delegate
+        {
+            bool ok = Health.SetWatchdog(!watchdog);
+            watchdog = Health.WatchdogOn(); Sync();
+            if (!ok) Fail(L.T("Windows refused to change the scheduled task.", "Windows không cho thay đổi tác vụ định kỳ."));
+        };
+
+        y += 8; Controls.Add(new Label { BackColor = th.Line, Bounds = new Rectangle(S(Pad), S(y), S(W - 2 * Pad), 1) }); y += 12;
+        for (int i = Health.Seen().Count + 3; i > 0; i--)
+        {
+            rows.Add(new[] { Lab(Pad, y, 20, 20, small, th.Dim), Lab(Pad + 20, y, 132, 20, small, th.Dim), Lab(Pad + 152, y, W - 2 * Pad - 152, 20, small, th.Text) });
+            y += 25;
+        }
+        canRestore = NeedsRestore(Health.Rule());
+        if (canRestore)
+        {
+            Btn(Pad, y + 6, 190, L.T("Restore GEMINI.md rule", "Khôi phục quy tắc")).Click += delegate { try { Health.RestoreRule(); } catch (Exception e) { Fail(e.Message); } Sync(); };
+            y += 42;
+        }
+
+        y += 12;
+        Btn(Pad, y, 96, L.T("Log", "Nhật ký")).Click += delegate { TrayApp.Open(Outbox.LogPath); };
+        Btn(Pad + 104, y, 96, L.Vi ? "English" : "Tiếng Việt").Click += delegate { app.SetLanguage(L.Vi ? "en" : "vi"); };
+        Btn(W - Pad - 96, y, 96, L.T("Exit", "Thoát")).Click += delegate { app.UserExit(); };
+        y += 32 + 18;
+        ClientSize = new Size(S(W), S(y));
+
+        watchdog = Health.WatchdogOn();
+        Sync();
+        tick.Tick += delegate { if (++n % 5 == 0) Sync(); else Status(); };
+        tick.Start();
+    }
+
+    static bool NeedsRestore(Health.Row rule) { return rule.State == 2 && Health.CanRestoreRule; }
+    void Fail(string s) { MessageBox.Show(this, s, "Antigravity Outbox", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+    Label Lab(int x, int y, int w, int h, Font f, Color c)
+    {
+        var l = new Label { Bounds = new Rectangle(S(x), S(y), S(w), S(h)), Font = f, ForeColor = c, AutoEllipsis = true, UseMnemonic = false };
+        Controls.Add(l); return l;
+    }
+    SwitchRow Sw(ref int y, string text, string note)
+    {
+        var s = new SwitchRow { Th = th, K = k, Small = small, Text = text, Note = note, AccessibleDescription = note, Bounds = new Rectangle(S(Pad), S(y), S(W - 2 * Pad), S(54)) };
+        y += 54; Controls.Add(s); return s;
+    }
+    Button Btn(int x, int y, int w, string text)
+    {
+        var b = new Button { Text = text, Font = small, FlatStyle = FlatStyle.Flat, ForeColor = th.Text, BackColor = th.Back, Cursor = Cursors.Hand, Bounds = new Rectangle(S(x), S(y), S(w), S(32)) };
+        b.FlatAppearance.BorderColor = th.Off;
+        Controls.Add(b); return b;
+    }
+
+    void Status()
+    {
+        state.Text = Outbox.Paused ? L.T("Paused", "Đang tạm dừng") : L.T("Accepting commands", "Đang nhận lệnh");
+        state.ForeColor = Outbox.Paused ? th.Warn : th.Text;
+        sub.Text = Outbox.Running + L.T(" running", " lệnh đang chạy") + " · " + (Outbox.LastCommand == DateTime.MinValue
+            ? L.T("no command since it opened", "chưa có lệnh nào từ lúc mở")
+            : L.T("last command at ", "lệnh gần nhất lúc ") + Outbox.LastCommand.ToString("HH:mm dd/MM", CultureInfo.InvariantCulture));
+        accept.Checked = !Outbox.Paused;
+    }
+    void Sync()
+    {
+        Status();
+        startup.Checked = TrayApp.IsAutoStart();
+        reopen.Enabled = startup.Checked; reopen.Checked = watchdog;
+        var list = Health.Seen();
+        var rule = Health.Rule();
+        list.Add(rule); list.Add(Health.Sandbox()); list.Add(Health.InPath());
+        // A new product or a lost rule changes the height: rebuild. / Có sản phẩm mới hoặc mất quy tắc thì đổi chiều cao: dựng lại.
+        if (list.Count != rows.Count || canRestore != NeedsRestore(rule)) { if (IsHandleCreated) app.Rebuild(); return; }
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = list[i];
+            rows[i][0].Text = r.State == 1 ? "✓" : r.State == 2 ? "!" : "–";
+            rows[i][0].ForeColor = r.State == 1 ? th.Accent : r.State == 2 ? th.Warn : th.Dim;
+            rows[i][1].Text = r.Name; rows[i][2].Text = r.Text;
+            rows[i][2].ForeColor = r.State == 2 ? th.Warn : th.Text;
+        }
+    }
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int on = th.Dark ? 1 : 0;
+        try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }   // dark title bar / thanh tiêu đề tối
+    }
+    protected override bool ProcessDialogKey(Keys key) { if (key == Keys.Escape) { Close(); return true; } return base.ProcessDialogKey(key); }
+    protected override void Dispose(bool d) { if (d) tick.Dispose(); base.Dispose(d); if (d) { big.Dispose(); small.Dispose(); } }
+}
+
 class TrayApp : ApplicationContext
 {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", Name = "AntigravityOutbox";
@@ -462,24 +811,79 @@ class TrayApp : ApplicationContext
     ToolStripMenuItem active;
     readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 2000 };
 
-    public TrayApp()
+    readonly Icon icon = MakeIcon();
+    readonly Control ui = new Control();   // brings calls to the UI thread / đưa lời gọi về luồng giao diện
+    ControlPanel panel;
+    int ticks; string warned = "";
+
+    public TrayApp(EventWaitHandle showEvent, bool show)
     {
-        tray = new NotifyIcon { Icon = MakeIcon(), Visible = true };
+        var handle = ui.Handle;   // forces the handle to exist / buộc tạo handle
+        tray = new NotifyIcon { Icon = icon, Visible = true };
+        tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowPanel(); };
+        tray.BalloonTipClicked += delegate { ShowPanel(); };
         BuildMenu();
-        tick.Tick += delegate { Refresh(); };
+        tick.Tick += delegate { Refresh(); if (ticks++ % 300 == 5) CheckHealth(); };
         tick.Start();
+        // Opening the exe again shows the window of the running copy.
+        // Mở lại tệp exe thì hiện cửa sổ của bản đang chạy.
+        new Thread(() => { while (true) { showEvent.WaitOne(); try { ui.BeginInvoke((Action)ShowPanel); } catch { } } }) { IsBackground = true }.Start();
+        if (show) ui.BeginInvoke((Action)ShowPanel);
+    }
+
+    public void ShowPanel()
+    {
+        if (panel == null || panel.IsDisposed) panel = new ControlPanel(this, icon);
+        panel.Show();
+        if (panel.WindowState == FormWindowState.Minimized) panel.WindowState = FormWindowState.Normal;
+        panel.Activate();
+    }
+    public void Rebuild()
+    {
+        ui.BeginInvoke((Action)delegate
+        {
+            if (panel == null || panel.IsDisposed || panel.WindowState == FormWindowState.Minimized) return;
+            var old = panel;
+            panel = new ControlPanel(this, icon) { StartPosition = FormStartPosition.Manual, Location = old.Location };
+            panel.Show();
+            old.Dispose();
+        });
+    }
+    public void SetPaused(bool on) { Outbox.Paused = on; Health.SetFlag("Paused", on); Refresh(); }
+    public void SetLanguage(string v) { L.Choice = v; L.Save(); ui.BeginInvoke((Action)BuildMenu); Rebuild(); }
+    public void UserExit()
+    {
+        SetStoppedByUser(true);
+        Outbox.Log(L.T("EXIT (user chose Exit)", "THOÁT (người dùng chọn Thoát)"));
+        ExitThread();
+    }
+
+    // Every 10 minutes: tell the user once when something stops agents from reaching Outbox.
+    // Mỗi 10 phút: báo một lần khi có thứ khiến agent không tới được Outbox.
+    void CheckHealth()
+    {
+        string bad = "";
+        foreach (var r in new[] { Health.Rule(), Health.Sandbox(), Health.InPath() }) if (r.State == 2) bad += r.Name + ": " + r.Text + "\n";
+        if (bad != "" && bad != warned)
+        {
+            Outbox.Log(L.T("WARNING ", "CẢNH BÁO ") + bad.Trim().Replace("\n", "; "));
+            tray.ShowBalloonTip(10000, "Antigravity Outbox", bad.Trim(), ToolTipIcon.Warning);
+        }
+        warned = bad;
     }
 
     // (Re)build the tray menu in the current language.
     // Dựng (lại) menu khay theo ngôn ngữ hiện tại.
-    void BuildMenu()
+    public void BuildMenu()
     {
         var old = tray.ContextMenuStrip;
         var menu = new ContextMenuStrip();
         var title = new ToolStripMenuItem("Antigravity Outbox " + Outbox.Version) { Enabled = false };
         menu.Items.Add(title);
         menu.Items.Add(new ToolStripSeparator());
-        active = Add(menu, L.T("Accepting commands", "Đang nhận lệnh"), delegate { Outbox.Paused = !Outbox.Paused; Refresh(); });
+        var open = Add(menu, L.T("Open Outbox window", "Mở cửa sổ Outbox"), delegate { ShowPanel(); });
+        open.Font = new Font(open.Font, FontStyle.Bold);
+        active = Add(menu, L.T("Accepting commands", "Đang nhận lệnh"), delegate { SetPaused(!Outbox.Paused); });
         Add(menu, L.T("Open log", "Mở nhật ký"), delegate { Open(Outbox.LogPath); });
         Add(menu, L.T("Open detached jobs folder", "Mở thư mục lệnh chạy tách rời"), delegate { Directory.CreateDirectory(Outbox.JobDir); Open(Outbox.JobDir); });
         var startup = Add(menu, L.T("Start with Windows", "Khởi động cùng Windows"), null);
@@ -492,13 +896,13 @@ class TrayApp : ApplicationContext
         {
             string v = c.V;
             var it = new ToolStripMenuItem(c.T) { Checked = L.Choice == v };
-            it.Click += delegate { L.Choice = v; L.Save(); BuildMenu(); };
+            it.Click += delegate { SetLanguage(v); };
             lang.DropDownItems.Add(it);
         }
         menu.Items.Add(lang);
 
         menu.Items.Add(new ToolStripSeparator());
-        Add(menu, L.T("Exit", "Thoát"), delegate { ExitThread(); });
+        Add(menu, L.T("Exit", "Thoát"), delegate { UserExit(); });
 
         tray.ContextMenuStrip = menu;
         if (old != null) old.Dispose();
@@ -512,7 +916,7 @@ class TrayApp : ApplicationContext
         tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;   // tray tooltip limit / giới hạn chú thích khay
     }
 
-    static void Open(string path)
+    public static void Open(string path)
     {
         try { if (File.Exists(path) || Directory.Exists(path)) Process.Start(path); } catch { }
     }
@@ -524,14 +928,19 @@ class TrayApp : ApplicationContext
         return it;
     }
 
-    static bool IsAutoStart()
+    // Set when the user picks Exit, so the watchdog task (--ensure) leaves the app closed until a normal start.
+    // Bật khi người dùng chọn Thoát, để tác vụ canh (--ensure) không mở lại cho tới lần mở bình thường kế tiếp.
+    public static void SetStoppedByUser(bool on) { Health.SetFlag("StoppedByUser", on); }
+    public static bool IsStoppedByUser() { return Health.Flag("StoppedByUser"); }
+
+    public static bool IsAutoStart()
     {
         using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(Name) != null;
     }
     public static void SetAutoStart(bool on)
     {
         using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-            if (on) k.SetValue(Name, "\"" + Application.ExecutablePath + "\""); else k.DeleteValue(Name, false);
+            if (on) k.SetValue(Name, "\"" + Application.ExecutablePath + "\" --tray"); else k.DeleteValue(Name, false);
     }
 
     // Icon drawn in code: a box with an arrow leaving it.
@@ -556,7 +965,6 @@ class TrayApp : ApplicationContext
     {
         tick.Stop();
         tray.Visible = false;
-        Outbox.Log(L.T("EXIT (user chose Exit)", "THOÁT (người dùng chọn Thoát)"));
         base.ExitThreadCore();
     }
 }
@@ -567,19 +975,42 @@ static class Program
     static int Main(string[] args)
     {
         L.Load();
+        bool ensure = false, quiet = false;
         foreach (var a in args)
         {
-            if (a == "--autostart-on") { TrayApp.SetAutoStart(true); return 0; }
+            // Watchdog start: only if "Start with Windows" is on and the user did not choose Exit.
+            // Tác vụ canh gọi: chỉ mở khi đang bật "Khởi động cùng Windows" và người dùng không chọn Thoát.
+            if (a == "--ensure") { ensure = quiet = true; continue; }
+            if (a == "--tray") { quiet = true; continue; }
+            if (a == "--watchdog-on") return Health.SetWatchdog(true) ? 0 : 1;
+            if (a == "--watchdog-off") return Health.SetWatchdog(false) ? 0 : 1;
+            if (a == "--autostart-on") { TrayApp.SetAutoStart(true); TrayApp.SetStoppedByUser(false); return 0; }
             if (a == "--autostart-off") { TrayApp.SetAutoStart(false); return 0; }
         }
+        // Started from a hidden desktop (an agent's command): the server would be trapped there, let Task Scheduler start it.
+        // Bị mở từ desktop ẩn (lệnh của agent): máy chủ sẽ kẹt ở đó, nên nhờ Task Scheduler mở hộ.
+        if (!N.Desktop().Equals(@"WinSta0\Default", StringComparison.OrdinalIgnoreCase) && Health.RunWatchdog()) return 0;
+        N.SetProcessDPIAware();
         bool created;
+        var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\AntigravityOutbox-Show");
         using (new Mutex(true, @"Local\AntigravityOutbox", out created))
         {
-            if (!created) return 0; // already running / đã chạy rồi
-            Outbox.Log(L.T("START ", "KHỞI ĐỘNG ") + Outbox.Version + " pid " + Process.GetCurrentProcess().Id + ", desktop " + N.Desktop() + L.T(", in job: ", ", trong job: ") + (N.InJob() ? L.T("yes", "có") : L.T("no", "không")));
+            if (!created) // already running / đã chạy rồi
+            {
+                if (!quiet) { N.AllowSetForegroundWindow(-1); showEvent.Set(); }
+                return 0;
+            }
+            if (ensure && (TrayApp.IsStoppedByUser() || !TrayApp.IsAutoStart())) return 0;
+            if (!ensure) TrayApp.SetStoppedByUser(false);
+            if (TrayApp.IsAutoStart()) TrayApp.SetAutoStart(true); // refresh old entries without --tray / làm mới mục cũ chưa có --tray
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => Outbox.Log(L.T("CRASH ", "SẬP ") + e.ExceptionObject);
+            Application.ThreadException += (s, e) => Outbox.Log(L.T("UI ERROR ", "LỖI GIAO DIỆN ") + e.Exception);
+            SystemEvents.SessionEnding += (s, e) => Outbox.Log(L.T("WINDOWS SESSION ENDING ", "WINDOWS KẾT THÚC PHIÊN ") + e.Reason);
+            Outbox.Log(L.T("START ", "KHỞI ĐỘNG ") + Outbox.Version + " pid " + Process.GetCurrentProcess().Id + ", desktop " + N.Desktop() + L.T(", in job: ", ", trong job: ") + (N.InJob() ? L.T("yes", "có") : L.T("no", "không")) + (ensure ? L.T(", by watchdog", ", do tác vụ canh mở") : ""));
+            Outbox.Paused = Health.Flag("Paused"); // before listening / trước khi nghe lệnh
             new Thread(Outbox.Listen) { IsBackground = true }.Start();
             Application.EnableVisualStyles();
-            Application.Run(new TrayApp());
+            Application.Run(new TrayApp(showEvent, !quiet));
         }
         return 0;
     }

@@ -1,74 +1,6 @@
 # Antigravity Outbox
 
-**English** · [Tiếng Việt](#tiếng-việt) · [Changelog](CHANGELOG.md) · [Download](../../releases/latest)
-
-Lets the AI agent in Google Antigravity open apps on your Windows PC **and keep them open**.
-
-<img src="images/window-en.png" width="470" alt="Outbox window: three switches and the status of Antigravity">
-
-## Why you need it
-
-Antigravity runs each agent command inside a box called exebox. When the command ends, every app it opened is closed. Some versions also hide those apps from your screen.
-
-Outbox runs the command outside that box, so apps such as AutoCAD, Excel or CapCut appear, stay open, and can be controlled by the agent.
-
-## Install
-
-1. In Antigravity, turn the **Terminal Sandbox off**.
-2. Send this to the agent:
-
-   > Read and follow this guide to install Antigravity Outbox: https://github.com/gabeohp91/antigravity-outbox/blob/main/AGENT_GUIDE.md
-
-3. Restart Antigravity.
-
-The agent builds Outbox from source, installs it and adds a rule to `GEMINI.md` (your file is backed up first). From then on, agents use Outbox by themselves. To update, send the same message again.
-
-Needs Windows 10 or 11. No administrator rights.
-
-## The window
-
-Click the tray icon, or search for "Antigravity Outbox" in Start.
-
-| Switch | What it does |
-|---|---|
-| **Accept commands from Antigravity** | Turn off to pause Outbox |
-| **Start with Windows** | Opens in the tray when you sign in |
-| **Reopen if it gets closed** | Brings Outbox back within about a minute |
-
-Closing the window leaves Outbox running. **Exit** really closes it.
-
-The lower half shows how your version of Antigravity runs commands, and warns you if something stops agents from reaching Outbox.
-
-## Is it safe?
-
-- Only your Windows account can send commands to Outbox. Other computers cannot.
-- Commands run with your normal rights, never as administrator.
-- It does not bypass the Terminal Sandbox. With the sandbox on, commands cannot reach Outbox.
-- The start of every command is saved in a log on your PC.
-
-**Agents can do more on your real desktop with Outbox, so install it only if you trust the agents you run.**
-
-## Commands
-
-Agents normally write these for you.
-
-| Command | Use |
-|---|---|
-| `outbox '<command>'` | Run and wait for the result |
-| `outbox --detach '<command>'` | Open an app or start a long job |
-| `outbox --status` | Check that Outbox is working |
-
-If you see exit code `125`, the command was not run: Outbox is closed or paused, or the sandbox is on. All options, the rule text and the **uninstall** steps are in [AGENT_GUIDE.md](AGENT_GUIDE.md).
-
-To build it yourself, run `build.cmd`. The files in [Releases](../../releases/latest) are not code-signed, so Windows may show a warning.
-
-[MIT License](LICENSE) © Nguyễn Duy Tùng ([duytung.vn](https://duytung.vn))
-
----
-
-# Tiếng Việt
-
-[English](#antigravity-outbox) · **Tiếng Việt** · [Nhật ký thay đổi](CHANGELOG.md) · [Tải về](../../releases/latest)
+**Tiếng Việt** · [English](#english) · [Nhật ký thay đổi](CHANGELOG.md) · [Tải về](../../releases/latest)
 
 Giúp AI Agent trong Google Antigravity mở ứng dụng trên máy Windows của bạn **và giữ ứng dụng không bị tắt**.
 
@@ -131,3 +63,71 @@ Nếu gặp mã thoát `125` thì lệnh chưa được chạy: Outbox đang t�
 Muốn tự biên dịch, chạy `build.cmd`. Tệp ở mục [Releases](../../releases/latest) chưa ký số nên Windows có thể cảnh báo.
 
 [Giấy phép MIT](LICENSE) © Nguyễn Duy Tùng ([duytung.vn](https://duytung.vn))
+
+---
+
+# English
+
+[Tiếng Việt](#antigravity-outbox) · **English** · [Changelog](CHANGELOG.md) · [Download](../../releases/latest)
+
+Lets the AI agent in Google Antigravity open apps on your Windows PC **and keep them open**.
+
+<img src="images/window-en.png" width="470" alt="Outbox window: three switches and the status of Antigravity">
+
+## Why you need it
+
+Antigravity runs each agent command inside a box called exebox. When the command ends, every app it opened is closed. Some versions also hide those apps from your screen.
+
+Outbox runs the command outside that box, so apps such as AutoCAD, Excel or CapCut appear, stay open, and can be controlled by the agent.
+
+## Install
+
+1. In Antigravity, turn the **Terminal Sandbox off**.
+2. Send this to the agent:
+
+   > Read and follow this guide to install Antigravity Outbox: https://github.com/gabeohp91/antigravity-outbox/blob/main/AGENT_GUIDE.md
+
+3. Restart Antigravity.
+
+The agent builds Outbox from source, installs it and adds a rule to `GEMINI.md` (your file is backed up first). From then on, agents use Outbox by themselves. To update, send the same message again.
+
+Needs Windows 10 or 11. No administrator rights.
+
+## The window
+
+Click the tray icon, or search for "Antigravity Outbox" in Start.
+
+| Switch | What it does |
+|---|---|
+| **Accept commands from Antigravity** | Turn off to pause Outbox |
+| **Start with Windows** | Opens in the tray when you sign in |
+| **Reopen if it gets closed** | Brings Outbox back within about a minute |
+
+Closing the window leaves Outbox running. **Exit** really closes it.
+
+The lower half shows how your version of Antigravity runs commands, and warns you if something stops agents from reaching Outbox.
+
+## Is it safe?
+
+- Only your Windows account can send commands to Outbox. Other computers cannot.
+- Commands run with your normal rights, never as administrator.
+- It does not bypass the Terminal Sandbox. With the sandbox on, commands cannot reach Outbox.
+- The start of every command is saved in a log on your PC.
+
+**Agents can do more on your real desktop with Outbox, so install it only if you trust the agents you run.**
+
+## Commands
+
+Agents normally write these for you.
+
+| Command | Use |
+|---|---|
+| `outbox '<command>'` | Run and wait for the result |
+| `outbox --detach '<command>'` | Open an app or start a long job |
+| `outbox --status` | Check that Outbox is working |
+
+If you see exit code `125`, the command was not run: Outbox is closed or paused, or the sandbox is on. All options, the rule text and the **uninstall** steps are in [AGENT_GUIDE.md](AGENT_GUIDE.md).
+
+To build it yourself, run `build.cmd`. The files in [Releases](../../releases/latest) are not code-signed, so Windows may show a warning.
+
+[MIT License](LICENSE) © Nguyễn Duy Tùng ([duytung.vn](https://duytung.vn))
